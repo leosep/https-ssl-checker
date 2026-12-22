@@ -7,6 +7,7 @@ Este proyecto es una herramienta en Python que verifica los certificados SSL de 
 - Verifica certificados SSL para una lista de URLs.
 - Envía alertas por correo electrónico cuando se detectan certificados problemáticos.
 - Avisa cuando a un certificado le quedan menos de 30 días para caducar.
+- Detecta certificados revocados mediante OCSP, si la autoridad emisora lo ofrece. Si la consulta falla, se anota en el log sin enviar aviso.
 - Registra información detallada sobre el estado de los certificados.
 
 ## Requisitos
@@ -18,7 +19,7 @@ Este proyecto es una herramienta en Python que verifica los certificados SSL de 
 
 1. Clona este repositorio.
 2. Asegúrate de tener Python instalado.
-3. Instala las dependencias si es necesario (el código usa bibliotecas estándar de Python).
+3. Instala las dependencias: `pip install -r requirements.txt`.
 
 ## Uso
 
@@ -38,6 +39,7 @@ El código de salida es `0` si la ejecución se completó (aunque haya certifica
 ## Archivos
 
 - `main.py`: Script principal.
+- `requirements.txt`: Dependencias.
 - `websites.txt`: Lista de URLs a verificar.
 - `emails.txt`: Lista de correos electrónicos para notificaciones.
 - `test_main.py`: Pruebas (`python -m unittest`).

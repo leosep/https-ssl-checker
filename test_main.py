@@ -5,8 +5,15 @@ import ssl
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509 import ocsp
+from cryptography.x509.oid import AuthorityInformationAccessOID, ExtendedKeyUsageOID, NameOID
 
 import main
 
@@ -48,6 +55,20 @@ class ParseTargetTest(unittest.TestCase):
 @patch('main.ssl.create_default_context')
 @patch('main.socket.create_connection')
 class CheckTest(unittest.TestCase):
+    def setUp(self):
+        patcher = patch('main.is_revoked', return_value=False)
+        self.is_revoked = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_revocation(self, connect, context, sleep):
+        self.set_expiry(context, 90)
+        self.is_revoked.return_value = True
+        self.assertEqual(main.check_ssl_certificate('a.com'), 'certificado revocado')
+        self.is_revoked.return_value = None
+        self.assertIsNone(main.check_ssl_certificate('a.com'))
+        self.is_revoked.side_effect = TimeoutError('slow')
+        self.assertIsNone(main.check_ssl_certificate('a.com'))
+
     def set_expiry(self, context, days):
         # One extra minute so the time the test takes doesn't change the day count
         expires = time.gmtime(time.time() + days * 86400 + 60)
@@ -82,6 +103,76 @@ class CheckTest(unittest.TestCase):
     def test_invalid_url_does_not_connect(self, connect, context, sleep):
         self.assertIn('URL no válida', main.check_ssl_certificate('a.com:port'))
         connect.assert_not_called()
+
+
+class RevocationTest(unittest.TestCase):
+    NOW = datetime.now(timezone.utc)
+
+    def make_cert(self, name, key, issuer_name, issuer_key, *extensions):
+        def x509_name(text):
+            return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, text)])
+        builder = (x509.CertificateBuilder()
+                   .subject_name(x509_name(name)).issuer_name(x509_name(issuer_name))
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(self.NOW - timedelta(days=1))
+                   .not_valid_after(self.NOW + timedelta(days=90)))
+        for extension in extensions:
+            builder = builder.add_extension(extension, critical=False)
+        return builder.sign(issuer_key, hashes.SHA256())
+
+    def setUp(self):
+        self.ca_key, self.key = (ec.generate_private_key(ec.SECP256R1()) for _ in range(2))
+        self.ca = self.make_cert('ca', self.ca_key, 'ca', self.ca_key)
+        self.cert = self.make_cert('a.com', self.key, 'ca', self.ca_key, x509.AuthorityInformationAccess([
+            x509.AccessDescription(method, x509.UniformResourceIdentifier(url)) for method, url in (
+                (AuthorityInformationAccessOID.OCSP, 'http://ca.test/ocsp'),
+                (AuthorityInformationAccessOID.CA_ISSUERS, 'http://ca.test/ca'))]))
+
+    def check(self, status=ocsp.OCSPCertStatus.GOOD, cert=None, signer=None, key=None,
+              age=0, encoding=serialization.Encoding.DER):
+        revoked = status == ocsp.OCSPCertStatus.REVOKED
+        update = self.NOW - timedelta(days=age)
+        builder = ocsp.OCSPResponseBuilder().add_response(
+            cert or self.cert, self.ca, hashes.SHA1(), status, update, update + timedelta(days=1),
+            update if revoked else None, None,
+        ).responder_id(ocsp.OCSPResponderEncoding.HASH, signer or self.ca)
+        if signer:
+            builder = builder.certificates([signer])
+        response = builder.sign(key or self.ca_key, hashes.SHA256())
+        replies = [self.ca.public_bytes(encoding), response.public_bytes(serialization.Encoding.DER)]
+        with patch('main.fetch', side_effect=replies):
+            return main.is_revoked(self.cert.public_bytes(serialization.Encoding.DER))
+
+    def test_status(self):
+        self.assertIs(self.check(), False)
+        self.assertIs(self.check(encoding=serialization.Encoding.PEM), False)
+        self.assertIs(self.check(ocsp.OCSPCertStatus.REVOKED), True)
+        with self.assertRaisesRegex(ValueError, 'unknown'):
+            self.check(ocsp.OCSPCertStatus.UNKNOWN)
+
+    def test_delegated_responder(self):
+        usage = x509.ExtendedKeyUsage([ExtendedKeyUsageOID.OCSP_SIGNING])
+        signer = self.make_cert('ocsp', self.key, 'ca', self.ca_key, usage)
+        self.assertIs(self.check(ocsp.OCSPCertStatus.REVOKED, signer=signer, key=self.key), True)
+        usage = x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH])
+        signer = self.make_cert('web', self.key, 'ca', self.ca_key, usage)
+        with self.assertRaisesRegex(ValueError, 'not authorized'):
+            self.check(signer=signer, key=self.key)
+
+    def test_untrustworthy_responses(self):
+        with self.assertRaises(Exception):
+            self.check(key=self.key)
+        with self.assertRaisesRegex(ValueError, 'outdated'):
+            self.check(age=5)
+        with self.assertRaisesRegex(ValueError, 'another certificate'):
+            self.check(cert=self.make_cert('b.com', self.key, 'ca', self.ca_key))
+
+    def test_no_ocsp(self):
+        self.assertIsNone(main.is_revoked(self.ca.public_bytes(serialization.Encoding.DER)))
+
+    def test_fetch_rejects_local_files(self):
+        with self.assertRaises(ValueError):
+            main.fetch('file:///etc/passwd')
 
 
 @patch('main.smtplib.SMTP')

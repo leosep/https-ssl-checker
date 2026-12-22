@@ -9,6 +9,14 @@ from concurrent.futures import ThreadPoolExecutor
 from email.mime.text import MIMEText
 from pathlib import Path
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.serialization import pkcs7
+from cryptography.x509 import ocsp
+from cryptography.x509.oid import AuthorityInformationAccessOID, ExtendedKeyUsageOID
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -39,6 +47,95 @@ def parse_target(url):
     return parsed.hostname, parsed.port or 443
 
 
+def fetch(url, data=None):
+    """Download a URL found in a certificate, POSTing data as an OCSP request if given."""
+    if urlparse(url).scheme not in ('http', 'https'):
+        raise ValueError(f"unsupported URL {url}")
+    headers = {'Content-Type': 'application/ocsp-request'} if data else {}
+    with urlopen(Request(url, data=data, headers=headers), timeout=TIMEOUT) as response:
+        return response.read(1_000_000)
+
+
+def load_issuer(cert, data):
+    """Return the certificate in data (DER, PEM or PKCS#7) that issued cert."""
+    for loader in (
+        lambda d: [x509.load_der_x509_certificate(d)],
+        x509.load_pem_x509_certificates,
+        pkcs7.load_der_pkcs7_certificates,
+    ):
+        try:
+            candidates = loader(data)
+        except ValueError:
+            continue
+        for candidate in candidates:
+            try:
+                cert.verify_directly_issued_by(candidate)
+                return candidate
+            except Exception:  # wrong name, key type or signature
+                continue
+    raise ValueError("issuer certificate not found")
+
+
+def verify_ocsp_signature(response, issuer):
+    """Raise an exception unless the issuer, or a responder it authorized, signed it."""
+    signer = issuer
+    for cert in response.certificates:
+        if cert == issuer:
+            continue
+        cert.verify_directly_issued_by(issuer)
+        usage = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        now = time.time()
+        if ExtendedKeyUsageOID.OCSP_SIGNING not in usage or not (
+                cert.not_valid_before_utc.timestamp() <= now <= cert.not_valid_after_utc.timestamp()):
+            raise ValueError("responder is not authorized to sign")
+        signer = cert
+        break
+
+    key = signer.public_key()
+    args = (response.signature, response.tbs_response_bytes)
+    if isinstance(key, rsa.RSAPublicKey):
+        key.verify(*args, padding.PKCS1v15(), response.signature_hash_algorithm)
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        key.verify(*args, ec.ECDSA(response.signature_hash_algorithm))
+    else:
+        raise ValueError("unsupported responder key")
+
+
+def is_revoked(cert_der):
+    """Return True if revoked, False if good, None if the CA offers no OCSP.
+
+    Raises an exception if the status could not be determined.
+    """
+    cert = x509.load_der_x509_certificate(cert_der)
+    try:
+        aia = cert.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value
+    except x509.ExtensionNotFound:
+        return None
+    urls = {d.access_method: d.access_location.value for d in aia}
+    ocsp_url = urls.get(AuthorityInformationAccessOID.OCSP)
+    issuer_url = urls.get(AuthorityInformationAccessOID.CA_ISSUERS)
+    if not (ocsp_url and issuer_url):
+        return None
+
+    issuer = load_issuer(cert, fetch(issuer_url))
+    # SHA1 only identifies the certificate here; it is what every responder accepts
+    request = ocsp.OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1()).build()
+    data = fetch(ocsp_url, request.public_bytes(serialization.Encoding.DER))
+    response = ocsp.load_der_ocsp_response(data)
+    if response.response_status != ocsp.OCSPResponseStatus.SUCCESSFUL:
+        raise ValueError(f"OCSP responder answered {response.response_status.name}")
+    verify_ocsp_signature(response, issuer)
+    if (response.serial_number != cert.serial_number
+            or response.issuer_key_hash != request.issuer_key_hash
+            or response.issuer_name_hash != request.issuer_name_hash):
+        raise ValueError("OCSP response is for another certificate")
+    if response.next_update_utc and response.next_update_utc.timestamp() < time.time():
+        raise ValueError("OCSP response is outdated")
+    if response.certificate_status == ocsp.OCSPCertStatus.UNKNOWN:
+        raise ValueError("OCSP status is unknown")
+    return response.certificate_status == ocsp.OCSPCertStatus.REVOKED
+
+
 def check_ssl_certificate(url):
     """Return None if the certificate is valid and not about to expire, or the problem."""
     try:
@@ -55,6 +152,7 @@ def check_ssl_certificate(url):
             with socket.create_connection((hostname, port), timeout=TIMEOUT) as sock:
                 with context.wrap_socket(sock, server_hostname=hostname) as ssl_sock:
                     not_after = ssl_sock.getpeercert()['notAfter']
+                    cert_der = ssl_sock.getpeercert(binary_form=True)
             break
         except ssl.SSLCertVerificationError as e:
             # Retrying won't fix a bad certificate
@@ -68,6 +166,18 @@ def check_ssl_certificate(url):
     else:
         logging.error(f"Could not check certificate for {url}: {error}")
         return f"no se pudo verificar: {error}"
+
+    try:
+        revoked = is_revoked(cert_der)
+    except Exception as e:
+        # An unavailable OCSP responder says nothing bad about the site itself
+        logging.warning(f"Could not check revocation for {url}: {e}")
+    else:
+        if revoked:
+            logging.warning(f"Certificate for {url} is revoked")
+            return "certificado revocado"
+        if revoked is None:
+            logging.info(f"Revocation not checked for {url}: its CA offers no OCSP")
 
     expires = ssl.cert_time_to_seconds(not_after)
     days_left = int((expires - time.time()) // 86400)
