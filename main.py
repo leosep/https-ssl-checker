@@ -1,127 +1,142 @@
-import ssl
-import smtplib
 import logging
 import os
+import smtplib
 import socket
-import io
-from datetime import datetime
-from urllib.parse import urlparse
+import ssl
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.utils import parsedate_to_datetime
-def load_urls(filename):
-    try:
-        with open(filename, 'r') as f:
-            urls = [line.strip() for line in f if line.strip()]
-        return urls
-    except FileNotFoundError:
-        logging.error(f"File {filename} not found")
-        return []
-    except Exception as e:
-        logging.error(f"Error reading {filename}: {e}")
-        return []
+from pathlib import Path
+from urllib.parse import urlparse
 
-def load_emails(filename):
+BASE_DIR = Path(__file__).resolve().parent
+
+TIMEOUT = 10  # seconds, for each network operation
+ATTEMPTS = 3  # tries per site before reporting a connection problem
+RETRY_DELAY = 1  # seconds, multiplied by the attempt number
+MAX_WORKERS = 10
+EXPIRY_WARNING_DAYS = 30  # alert when a certificate expires within this many days
+
+
+def load_lines(filename):
+    """Return the unique entries of a file, ignoring blank lines and # comments."""
     try:
-        with open(filename, 'r') as f:
-            emails = [line.strip() for line in f if line.strip()]
-        return emails
-    except FileNotFoundError:
-        logging.error(f"File {filename} not found")
-        return []
-    except Exception as e:
+        # utf-8-sig drops the BOM that Windows editors may add
+        text = (BASE_DIR / filename).read_text(encoding='utf-8-sig')
+    except (OSError, UnicodeDecodeError) as e:
         logging.error(f"Error reading {filename}: {e}")
         return []
+    lines = (line.strip() for line in text.splitlines())
+    return list(dict.fromkeys(l for l in lines if l and not l.startswith('#')))
+
+
+def parse_target(url):
+    """Return (hostname, port); the scheme is optional. Raises ValueError."""
+    parsed = urlparse(url if '://' in url else f'//{url}')
+    if not parsed.hostname:
+        raise ValueError("no hostname")
+    return parsed.hostname, parsed.port or 443
+
+
 def check_ssl_certificate(url):
+    """Return None if the certificate is valid and not about to expire, or the problem."""
     try:
-        parsed = urlparse(url)
-        hostname = parsed.hostname
-        port = parsed.port or 443
+        hostname, port = parse_target(url)
+    except ValueError as e:
+        logging.error(f"Invalid URL {url}: {e}")
+        return f"URL no válida: {e}"
 
-        # Create SSL context with verification
-        context = ssl.create_default_context()
-        context.check_hostname = True
-        context.verify_mode = ssl.CERT_REQUIRED
+    # The default context verifies the chain, the hostname and the expiry date
+    context = ssl.create_default_context()
 
-        # Connect and wrap socket
-        sock = socket.create_connection((hostname, port))
-        ssl_sock = context.wrap_socket(sock, server_hostname=hostname)
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with socket.create_connection((hostname, port), timeout=TIMEOUT) as sock:
+                with context.wrap_socket(sock, server_hostname=hostname) as ssl_sock:
+                    not_after = ssl_sock.getpeercert()['notAfter']
+            break
+        except ssl.SSLCertVerificationError as e:
+            # Retrying won't fix a bad certificate
+            logging.warning(f"Certificate for {url} is invalid: {e.verify_message}")
+            return f"certificado inválido: {e.verify_message}"
+        except (OSError, UnicodeError) as e:
+            error = e
+            logging.warning(f"Attempt {attempt}/{ATTEMPTS} failed for {url}: {e}")
+            if attempt < ATTEMPTS:
+                time.sleep(RETRY_DELAY * attempt)
+    else:
+        logging.error(f"Could not check certificate for {url}: {error}")
+        return f"no se pudo verificar: {error}"
 
-        # Get certificate info
-        cert = ssl_sock.getpeercert()
+    expires = ssl.cert_time_to_seconds(not_after)
+    days_left = int((expires - time.time()) // 86400)
+    if days_left < EXPIRY_WARNING_DAYS:
+        date = time.strftime('%Y-%m-%d', time.gmtime(expires))
+        logging.warning(f"Certificate for {url} expires on {date} ({days_left} days left)")
+        return f"el certificado caduca pronto: {date} (días restantes: {days_left})"
 
-        # Check expiry
-        not_after_str = cert['notAfter']
-        not_after = parsedate_to_datetime(not_after_str)
-        now = datetime.utcnow().replace(tzinfo=not_after.tzinfo)
-        if now > not_after:
-            logging.warning(f"Certificate for {url} is expired (expired on {not_after})")
-            ssl_sock.close()
-            return False
+    logging.info(f"Certificate for {url} is valid ({days_left} days left)")
+    return None
 
-        ssl_sock.close()
-        logging.info(f"Certificate for {url} is valid")
-        return True
 
-    except ssl.SSLError as e:
-        logging.warning(f"Certificate for {url} is invalid: {e}")
+def send_notification_email(emails, problems):
+    """Email the problems ({url: description}). Return True if everyone was accepted."""
+    server_name = os.environ.get('SMTP_SERVER')
+    username = os.environ.get('SMTP_USERNAME')
+    password = os.environ.get('SMTP_PASSWORD')
+    if not (server_name and username and password):
+        logging.error("Email not sent: set SMTP_SERVER, SMTP_USERNAME and SMTP_PASSWORD")
         return False
-    except Exception as e:
-        logging.error(f"Error checking certificate for {url}: {e}")
-        return False
 
-def send_notification_email(emails, bad_certificates):
+    body = "Se detectaron problemas al verificar los certificados SSL de estos sitios:\n\n"
+    body += "\n".join(f"{url} - {problem}" for url, problem in problems.items())
+
     try:
-        smtp_server = 'smtp.example.com'
-        smtp_port = 587
-        smtp_username = 'your-email@example.com'
-        smtp_password = 'your-password'
-
-        msg = MIMEMultipart()
-        msg['From'] = smtp_username
+        port = int(os.environ.get('SMTP_PORT') or 587)
+        msg = MIMEText(body, 'plain', 'utf-8')
+        msg['From'] = username
         msg['To'] = ', '.join(emails)
         msg['Subject'] = 'Alerta de Certificado SSL'
 
-        body = f"Los siguientes sitios web tienen certificados SSL inválidos:\n\n" + "\n".join(bad_certificates)
-        msg.attach(MIMEText(body, 'plain'))
-
-        server = smtplib.SMTP(smtp_server, smtp_port)
-        server.starttls()
-        server.login(smtp_username, smtp_password)
-        text = msg.as_string()
-        server.sendmail(smtp_username, emails, text)
-        server.quit()
-
-        logging.info("Notification email sent successfully")
-    except Exception as e:
+        with smtplib.SMTP(server_name, port, timeout=TIMEOUT) as server:
+            server.starttls(context=ssl.create_default_context())
+            server.login(username, password)
+            refused = server.sendmail(username, emails, msg.as_string())
+    except (OSError, smtplib.SMTPException, ValueError) as e:
         logging.error(f"Failed to send notification email: {e}")
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+        return False
+
+    if refused:
+        logging.error(f"Recipients refused by the server: {', '.join(refused)}")
+        return False
+    logging.info("Notification email sent successfully")
+    return True
+
 
 def main():
-    # Load URLs and emails
-    urls = load_urls('websites.txt')
-    emails = load_emails('emails.txt')
-
+    """Return 0 if the run completed, 1 if sites could not be loaded or alerts not sent."""
+    urls = load_lines('websites.txt')
     if not urls:
         logging.error("No URLs found in websites.txt")
-        return
+        return 1
 
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        results = dict(zip(urls, executor.map(check_ssl_certificate, urls)))
+    problems = {url: problem for url, problem in results.items() if problem}
+
+    if not problems:
+        logging.info("All certificates are valid and none is about to expire")
+        return 0
+
+    logging.warning(f"Problems found in {len(problems)} of {len(urls)} sites")
+    emails = load_lines('emails.txt')
     if not emails:
-        logging.error("No emails found in emails.txt")
-        return
+        logging.error("No emails found in emails.txt, nobody was notified")
+        return 1
+    return 0 if send_notification_email(emails, problems) else 1
 
-    bad_certificates = []
-
-    for url in urls:
-        if not check_ssl_certificate(url):
-            bad_certificates.append(url)
-
-    if bad_certificates:
-        send_notification_email(emails, bad_certificates)
-        logging.info(f"Notification sent for {len(bad_certificates)} bad certificates")
-    else:
-        logging.info("All certificates are valid")
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    sys.exit(main())
